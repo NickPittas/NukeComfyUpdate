@@ -1,0 +1,1363 @@
+"""
+ComfyUI Process Node
+
+Main processing node that handles:
+- Frame and sequence sending to ComfyUI
+- Workflow execution with custom parameters
+- Result retrieval and integration back into Nuke
+- Support for various processing modes (single frame, sequence, interpolation)
+"""
+
+import nuke
+import nukescripts
+import os
+import json
+import threading
+import time
+from typing import Dict, List, Optional, Tuple, Any
+from .base_node import BaseComfyUINode
+
+
+class ComfyUIProcessNode(BaseComfyUINode):
+    """Main processing node for ComfyUI workflow execution"""
+
+    def __init__(self):
+        super().__init__("ComfyUI_Process")
+        self.processing_thread = None
+        self.processing_active = False
+        self.current_workflow = None
+        self.result_node = None
+
+    def _get_script_output_directory(self) -> Optional[str]:
+        """Get output directory based on Nuke script location.
+
+        Returns the path to <script_dir>/comfyui/ folder, creating it if needed.
+        Returns None if the Nuke script is unsaved.
+        """
+        script_name = nuke.root().name()
+        if not script_name or script_name == 'Root':
+            return None
+        # Check if the script file actually exists on disk
+        if not os.path.exists(script_name):
+            return None
+        script_dir = os.path.dirname(script_name)
+        output_dir = os.path.join(script_dir, 'comfyui')
+        os.makedirs(output_dir, exist_ok=True)
+        return output_dir
+
+    @classmethod
+    def create_node(cls) -> nuke.Node:
+        """Create a new ComfyUI Process node"""
+        # Create group node with input and output
+        node = nuke.createNode('Group', inpanel=False)
+        node.setName('ComfyUI_Process')
+
+        # Create internal structure
+        with node:
+            # Create multiple Input nodes to support multiple images/masks
+            input_nodes = []
+            for i in range(4):  # provision up to 4 external inputs
+                inp = nuke.createNode('Input', inpanel=False)
+                inp.setName(f'Input{i+1}')
+                input_nodes.append(inp)
+
+            # Output (initially connected to first input)
+            output_node = nuke.createNode('Output', inpanel=False)
+            output_node.setName('Output')
+            output_node.setInput(0, input_nodes[0])
+
+        # Create instance and setup
+        instance = cls()
+        instance.setup_process_knobs(node)
+
+        # Store instance reference in node
+        node.addKnob(nuke.Text_Knob('instance_id', '', str(id(instance))))
+
+        return node
+
+    def setup_process_knobs(self, node: nuke.Node):
+        """Setup process-specific knobs"""
+        # Processing settings (add Process first so it appears first)
+
+        process_tab = nuke.Tab_Knob('process_tab', 'Process')
+        node.addKnob(process_tab)
+
+        # Workflow selection
+        workflow_knob = nuke.Enumeration_Knob('workflow_name', 'Workflow', [])
+        workflow_knob.setTooltip('Select ComfyUI workflow to execute')
+        node.addKnob(workflow_knob)
+
+        load_params_knob = nuke.PyScript_Knob('load_params', 'Load Parameters')
+        load_params_knob.setCommand('import NukeComfy.menu as _nc_menu; _nc_menu.load_parameters_callback(nuke.thisNode())')
+        node.addKnob(load_params_knob)
+
+        # Processing mode
+        mode_knob = nuke.Enumeration_Knob('process_mode', 'Mode',
+                                         ['Single Frame', 'Frame Sequence', 'First-Last Interpolation', 'Video Generation'])
+        mode_knob.setTooltip('Processing mode for input frames')
+        node.addKnob(mode_knob)
+
+        # Frame range settings
+        use_frame_range_knob = nuke.Boolean_Knob('use_frame_range', 'Use Frame Range', False)
+        node.addKnob(use_frame_range_knob)
+
+        frame_range_knob = nuke.Range_Knob('frame_range', 'Frame Range')
+        frame_range_knob.setTooltip('Frame range to process (when enabled)')
+        node.addKnob(frame_range_knob)
+
+        # I/O settings UNDER THE PROCESS TAB (merged as requested)
+        input_format_knob = nuke.Enumeration_Knob('input_format', 'Input Format', ['PNG', 'EXR', 'JPEG'])
+        input_format_knob.setValue('PNG')
+        node.addKnob(input_format_knob)
+
+        input_colorspace_knob = nuke.Enumeration_Knob('input_colorspace', 'Input Colorspace',
+                                                     ['sRGB', 'Rec709', 'Linear', 'ACES'])
+        input_colorspace_knob.setValue('sRGB')
+        node.addKnob(input_colorspace_knob)
+
+        send_alpha_knob = nuke.Boolean_Knob('send_alpha', 'Send Alpha as Mask', False)
+        send_alpha_knob.setTooltip('Send alpha channel as separate mask image')
+        node.addKnob(send_alpha_knob)
+
+        # Output settings (still within Process tab)
+        output_format_knob = nuke.Enumeration_Knob('output_format', 'Output Format', ['PNG', 'EXR', 'JPEG'])
+        output_format_knob.setValue('PNG')
+        node.addKnob(output_format_knob)
+
+        output_colorspace_knob = nuke.Enumeration_Knob('output_colorspace', 'Output Colorspace',
+                                                      ['sRGB', 'Rec709', 'Linear', 'ACES'])
+        output_colorspace_knob.setValue('sRGB')
+        node.addKnob(output_colorspace_knob)
+
+        # Output directory is now automatically set to <script_dir>/comfyui/
+        # No manual output_dir knob needed
+
+        replace_input_knob = nuke.Boolean_Knob('replace_input', 'Replace Input', True)
+        replace_input_knob.setTooltip('Replace input with ComfyUI result')
+        node.addKnob(replace_input_knob)
+
+        # Now add base knobs so Parameters appears after Process
+        self.setup_base_knobs(node)
+
+        # Results
+        results_tab = nuke.Tab_Knob('results_tab', 'Results')
+        node.addKnob(results_tab)
+
+        # Always-present preview area under Results
+        if not node.knob('workflow_params_preview'):
+            preview_knob = nuke.Multiline_Eval_String_Knob('workflow_params_preview', 'Workflow Params Preview')
+            preview_knob.setEnabled(False)
+            node.addKnob(preview_knob)
+
+        result_path_knob = nuke.File_Knob('result_path', 'Result Path')
+        result_path_knob.setEnabled(False)
+        node.addKnob(result_path_knob)
+
+        result_info_knob = nuke.Multiline_Eval_String_Knob('result_info', 'Result Info')
+        result_info_knob.setEnabled(False)
+        node.addKnob(result_info_knob)
+
+        # Append ComfyUI tab LAST (merged with Advanced as requested)
+        try:
+            self.add_comfyui_knobs_last(node)
+        except Exception:
+            pass
+
+        # Auto-refresh workflows on startup (after ComfyUI tab exists)
+        self.refresh_workflows(node)
+        # Apply default workflow from settings if available
+        try:
+            from NukeComfy.ui.settings_dialog import SettingsDialog
+            default_wf = SettingsDialog.load_settings().get('default_workflow', '')
+            if default_wf and node.knob('workflow_name'):
+                values = list(node['workflow_name'].values())
+                if default_wf in values:
+                    node['workflow_name'].setValue(default_wf)
+        except Exception:
+            pass
+
+        # Setup knob changed callback
+        node.addKnob(nuke.PyScript_Knob('knobChanged', '',
+                     'ComfyUIProcessNode.knob_changed_callback(nuke.thisNode())'))
+
+    def refresh_workflows(self, node: nuke.Node):
+        """Refresh available workflows"""
+        try:
+            workflow_manager = self.get_workflow_manager(node)
+            workflows = workflow_manager.scan_workflows()
+
+            # Update workflow enumeration if knob exists
+            try:
+                if node.knob('workflow_name'):
+                    node['workflow_name'].setValues(workflows)
+            except Exception:
+                pass
+
+            if workflows:
+                self.update_status(node, f"Found {len(workflows)} workflows")
+            else:
+                self.update_status(node, "No workflows found")
+
+        except Exception as e:
+            self.update_status(node, f"Error refreshing workflows: {str(e)}", True)
+
+    def _remove_tab_section(self, node: nuke.Node, tab_name: str):
+        """Remove a tab and all knobs until the next Tab_Knob (exclusive)."""
+        try:
+            removing = False
+            to_remove = []
+            for knob in node.allKnobs():
+                if knob.name() == tab_name:
+                    removing = True
+                    to_remove.append(knob)
+                    continue
+                if removing:
+                    if isinstance(knob, nuke.Tab_Knob):
+                        break
+                    to_remove.append(knob)
+            for k in to_remove:
+                node.removeKnob(k)
+        except Exception:
+            pass
+
+    def _ensure_results_tab(self, node: nuke.Node):
+        """Ensure Results tab and its knobs exist."""
+        try:
+            if not node.knob('results_tab'):
+                results_tab = nuke.Tab_Knob('results_tab', 'Results')
+                node.addKnob(results_tab)
+            if not node.knob('result_path'):
+                result_path_knob = nuke.File_Knob('result_path', 'Result Path')
+                result_path_knob.setEnabled(False)
+                node.addKnob(result_path_knob)
+            if not node.knob('result_info'):
+                result_info_knob = nuke.Multiline_Eval_String_Knob('result_info', 'Result Info')
+                result_info_knob.setEnabled(False)
+                node.addKnob(result_info_knob)
+            if not node.knob('workflow_params_preview'):
+                preview_knob = nuke.Multiline_Eval_String_Knob('workflow_params_preview', 'Workflow Params Preview')
+                preview_knob.setEnabled(False)
+                node.addKnob(preview_knob)
+        except Exception:
+            pass
+
+    def load_parameters(self, node: nuke.Node):
+        """Load workflow parameters and create dynamic knobs; also show a text preview of nodes/inputs"""
+        try:
+            workflow_name = node['workflow_name'].value()
+            if not workflow_name:
+                self.update_status(node, "No workflow selected", True)
+                return
+
+            workflow_manager = self.get_workflow_manager(node)
+
+            # Always build a textual preview of nodes and their inputs
+            try:
+                wf_data = workflow_manager.load_workflow(workflow_name)
+                if not wf_data:
+                    self.update_status(node, "Workflow parsed but contains no nodes", True)
+                    preview_lines = [f"Workflow: {workflow_name}", "(no nodes)"]
+                else:
+                    preview_lines = [f"Workflow: {workflow_name}"]
+                    for node_id, node_info in (wf_data.items() if isinstance(wf_data, dict) else enumerate(wf_data)):
+                        if not isinstance(node_info, dict):
+                            continue
+                        class_type = node_info.get('class_type', '')
+                        preview_lines.append(f"\n[{node_id}] {class_type}")
+                        inputs = node_info.get('inputs', {}) or {}
+                        if inputs:
+                            for k, v in inputs.items():
+                                # Keep the preview readable; shorten long values
+                                s = str(v)
+                                if len(s) > 120:
+                                    s = s[:117] + '...'
+                                preview_lines.append(f"  - {k}: {s}")
+                        else:
+                            preview_lines.append("  (no inputs)")
+                preview_text = "\n".join(preview_lines)
+
+            except Exception as pe:
+                print(f"[ComfyUI] Preview build failed: {pe}")
+
+            # Build structured parameters
+            parameters = workflow_manager.get_workflow_parameters(workflow_name)
+
+            # Ensure dynamic knobs are added under Parameters, not ComfyUI:
+            # Remove Results and ComfyUI sections temporarily so the last active tab is Parameters
+            self._remove_tab_section(node, 'results_tab')
+            self._remove_tab_section(node, 'comfyui_tab')
+
+            # Create dynamic knobs (under Parameters)
+            if parameters:
+                self.create_dynamic_knobs(node, parameters)
+                self.update_status(node, f"Loaded {len(parameters)} parameters")
+            else:
+                # Still ensure Parameters tab remains clean (remove any prior dynamic knobs already handled)
+                self.update_status(node, "No parameters found in workflow")
+
+            # Restore Results and ComfyUI tabs in correct order (Results, then ComfyUI last)
+            self._ensure_results_tab(node)
+
+            # Update preview in Results (after ensuring it exists)
+            try:
+                if node.knob('workflow_params_preview'):
+                    node['workflow_params_preview'].setValue(preview_text)
+            except Exception:
+                pass
+
+            # Append ComfyUI tab LAST again
+            try:
+                self.add_comfyui_knobs_last(node)
+            except Exception:
+                pass
+
+        except Exception as e:
+            self.update_status(node, f"Error loading parameters: {str(e)}", True)
+
+    def process_current_frame(self, node: nuke.Node):
+        """Process current frame through ComfyUI"""
+        if self.processing_active:
+            self.update_status(node, "Processing already active", True)
+            return
+
+        self.processing_active = True
+        self.processing_thread = threading.Thread(
+            target=self._process_frame_thread,
+            args=(node, int(nuke.frame())),
+            daemon=True
+        )
+        self.processing_thread.start()
+
+    def process_frame_range(self, node: nuke.Node):
+        """Process frame range through ComfyUI"""
+        if self.processing_active:
+            self.update_status(node, "Processing already active", True)
+            return
+
+        # Get frame range
+        if node['use_frame_range'].value():
+            frame_range = node['frame_range'].value()
+            start_frame = int(frame_range[0])
+            end_frame = int(frame_range[1])
+        else:
+            # Use script frame range
+            start_frame = int(nuke.root()['first_frame'].value())
+            end_frame = int(nuke.root()['last_frame'].value())
+
+        self.processing_active = True
+        self.processing_thread = threading.Thread(
+            target=self._process_range_thread,
+            args=(node, start_frame, end_frame),
+            daemon=True
+        )
+        self.processing_thread.start()
+
+    def stop_processing(self, node: nuke.Node):
+        """Stop current processing"""
+        self.processing_active = False
+
+        # Try to interrupt ComfyUI execution
+        try:
+            connector = self.get_connector(node)
+            connector.interrupt_execution()
+            self.update_status(node, "Processing stopped")
+        except Exception as e:
+            self.update_status(node, f"Error stopping processing: {str(e)}", True)
+
+    def _process_frame_thread(self, node: nuke.Node, frame: int):
+        """Process single frame in background thread"""
+        try:
+            # Check if script is saved first
+            output_dir = self._get_script_output_directory()
+            if not output_dir:
+                self.update_status(node, "Please save your Nuke script first", True)
+                return
+
+            self.update_status(node, f"Processing frame {frame}")
+            self.update_progress(node, 0, "Preparing...")
+
+            # Validate settings
+            if not self.validate_settings(node):
+                return
+
+            # Determine if selected workflow actually requires image inputs
+            workflow_name = node['workflow_name'].value()
+            workflow_manager = self.get_workflow_manager(node)
+            needs_image = workflow_manager.workflow_requires_image(workflow_name) if workflow_name else False
+
+            input_paths: List[str] = []
+            mask_paths: List[Optional[str]] = []
+
+            if needs_image:
+                # Collect all connected inputs
+                sources = self._get_connected_inputs(node)
+                if not sources:
+                    self.update_status(node, "No input connected (workflow requires image)", True)
+                    return
+
+                # Convert each connected input to image file(s)
+                image_converter = self.get_image_converter(node)
+                input_format = node['input_format'].value().lower()
+                input_colorspace = node['input_colorspace'].value()
+
+                self.update_progress(node, 10, "Converting input image(s)...")
+                for idx, src in enumerate(sources):
+                    # Convert on main thread to avoid Nuke crashes
+                    try:
+                        p = nuke.executeInMainThreadWithResult(
+                            lambda s=src: image_converter.nuke_to_comfy_image(s, frame, input_format, input_colorspace)
+                        )
+                    except Exception:
+                        p = None
+                    if not p:
+                        self.update_status(node, f"Failed to convert input image {idx+1}", True)
+                        return
+                    input_paths.append(p)
+
+                    if node['send_alpha'].value():
+                        # Extract alpha on main thread to avoid crashes
+                        try:
+                            m = nuke.executeInMainThreadWithResult(
+                                lambda s=src: image_converter.extract_alpha_mask(s, frame)
+                            )
+                        except Exception:
+                            m = None
+                        mask_paths.append(m)
+                    else:
+                        mask_paths.append(None)
+
+            # Prepare workflow
+            self.update_progress(node, 30, "Preparing workflow...")
+            workflow = self._prepare_workflow(node, input_paths, mask_paths)
+
+            if not workflow:
+                self.update_status(node, "Failed to prepare workflow", True)
+                return
+
+            # Execute workflow
+            self.update_progress(node, 40, "Executing workflow...")
+            result = self._execute_workflow(node, workflow)
+
+            if not result:
+                self.update_status(node, "Workflow execution failed", True)
+                return
+
+            # Process results
+            self.update_progress(node, 80, "Processing results...")
+            self._process_results(node, result, frame)
+
+            self.update_progress(node, 100, "Complete")
+            self.update_status(node, f"Frame {frame} processed successfully")
+
+        except Exception as e:
+            self.update_status(node, f"Error processing frame: {str(e)}", True)
+        finally:
+            self.processing_active = False
+
+    def _process_range_thread(self, node: nuke.Node, start_frame: int, end_frame: int):
+        """Process frame range in background thread"""
+        try:
+            total_frames = end_frame - start_frame + 1
+            self.update_status(node, f"Processing {total_frames} frames")
+
+            # Validate settings
+            if not self.validate_settings(node):
+                return
+
+            mode = node['process_mode'].value()
+
+            if mode == 'Single Frame':
+                # Process each frame individually
+                for i, frame in enumerate(range(start_frame, end_frame + 1)):
+                    if not self.processing_active:
+                        break
+
+                    progress = (i / total_frames) * 100
+                    self.update_progress(node, progress, f"Frame {frame}")
+
+                    self._process_single_frame_sync(node, frame)
+
+            elif mode == 'Frame Sequence':
+                # Process as sequence
+                self._process_sequence(node, start_frame, end_frame)
+
+            elif mode == 'First-Last Interpolation':
+                # Process first and last frames for interpolation
+                self._process_interpolation(node, start_frame, end_frame)
+
+            elif mode == 'Video Generation':
+                # Process as video
+                self._process_video(node, start_frame, end_frame)
+
+            self.update_progress(node, 100, "Complete")
+            self.update_status(node, f"Range {start_frame}-{end_frame} processed successfully")
+
+        except Exception as e:
+            self.update_status(node, f"Error processing range: {str(e)}", True)
+        finally:
+            self.processing_active = False
+
+    def _get_connected_inputs(self, node: nuke.Node) -> List[nuke.Node]:
+        """Get all connected external input sources to this Group node in order."""
+        sources: List[nuke.Node] = []
+        try:
+            # Number of external input pipes
+            num_inputs = int(node.inputs()) if hasattr(node, 'inputs') else 1
+            for i in range(max(1, num_inputs)):
+                try:
+                    src = node.input(i)
+                    if src:
+                        sources.append(src)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return sources
+
+    def _prepare_workflow(self, node: nuke.Node, input_paths: List[str], mask_paths: List[Optional[str]]) -> Optional[Dict]:
+        """Prepare workflow with current parameters and uploaded images if any"""
+        try:
+            workflow_name = node['workflow_name'].value()
+            if not workflow_name:
+                return None
+
+            workflow_manager = self.get_workflow_manager(node)
+
+            # Get parameter values gated by 'enable_' checkboxes
+            parameter_values: Dict[str, Any] = {}
+            parameters = workflow_manager.get_workflow_parameters(workflow_name)
+
+            for param_key in parameters.keys():
+                enable_name = f"enable_{param_key}"
+                if node.knob(enable_name) and bool(node[enable_name].value()):
+                    if node.knob(param_key):
+                        val = node[param_key].value()
+                        # Normalize strings to plain str without trailing newlines
+                        if isinstance(val, str):
+                            val = val.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+                        parameter_values[param_key] = val
+
+            # Apply selected parameters to workflow
+            workflow = workflow_manager.apply_parameters(workflow_name, parameter_values)
+            if not workflow:
+                return None
+
+            # If we have input images, upload them and map to image parameters in order
+            if input_paths:
+                connector = self.get_connector(node)
+                uploaded_names: List[str] = []
+                for p in input_paths:
+                    resp = connector.upload_image(p, subfolder="", overwrite=True)
+                    name = None
+                    try:
+                        if isinstance(resp, dict):
+                            name = resp.get('name') or resp.get('filename') or resp.get('path')
+                    except Exception:
+                        name = None
+                    if not name:
+                        import os as _os
+                        name = _os.path.basename(p)
+                    uploaded_names.append(name)
+
+                # Map uploaded images only to LoadImage nodes (not LoadImageMask)
+                # Determine node order by numeric id for stability
+                def _sorted_node_ids_of(class_name: str) -> List[str]:
+                    ids = [nid for nid, nd in workflow.items() if isinstance(nd, dict) and nd.get('class_type') == class_name]
+                    try:
+                        ids.sort(key=lambda x: int(x))
+                    except Exception:
+                        ids.sort()
+                    return ids
+
+                load_image_ids = _sorted_node_ids_of('LoadImage')
+                for idx, nid in enumerate(load_image_ids):
+                    if idx >= len(uploaded_names):
+                        break
+                    if nid in workflow and 'inputs' in workflow[nid]:
+                        workflow[nid]['inputs']['image'] = uploaded_names[idx]
+
+                # If we have masks, upload and map them to LoadImageMask nodes
+                if mask_paths:
+                    mask_uploaded: List[str] = []
+                    for mp in mask_paths:
+                        if not mp:
+                            continue
+                        try:
+                            mresp = connector.upload_image(mp, subfolder="", overwrite=True)
+                            mname = None
+                            if isinstance(mresp, dict):
+                                mname = mresp.get('name') or mresp.get('filename') or mresp.get('path')
+                            if not mname:
+                                import os as _os
+                                mname = _os.path.basename(mp)
+                            mask_uploaded.append(mname)
+                        except Exception:
+                            continue
+
+                    if mask_uploaded:
+                        load_mask_ids = _sorted_node_ids_of('LoadImageMask')
+                        for idx, nid in enumerate(load_mask_ids):
+                            if idx >= len(mask_uploaded):
+                                break
+                            if nid in workflow and 'inputs' in workflow[nid]:
+                                workflow[nid]['inputs']['image'] = mask_uploaded[idx]
+
+            # Reconcile model combo names with server-available options (e.g., UNET/CLIP/VAE/Lora)
+            try:
+                connector = self.get_connector(node)
+                self._reconcile_combo_names_with_server(workflow, connector)
+            except Exception as _e:
+                # Non-fatal; continue with best-effort prompt
+                print(f"[ComfyUI] Warning: could not reconcile combo names: {_e}")
+
+            return workflow
+
+
+
+        except Exception as e:
+            self.log_error(node, f"Error preparing workflow: {str(e)}")
+            return None
+    def _reconcile_combo_names_with_server(self, workflow: Dict, connector) -> None:
+        """Ensure *_name combo values match server-side allowed lists by best-effort mapping.
+        This resolves 'value_not_in_list' errors for model pickers when subfolder prefixes differ.
+        """
+        try:
+            schema = connector.get_object_info() or {}
+        except Exception:
+            schema = {}
+
+        def get_allowed(class_type: str, param_name: str) -> List[str]:
+            def extract_from_node_def(node_def: dict) -> List[str]:
+                # Try common locations for choices
+                for section in ('input', 'inputs', 'parameters'):
+                    sec = node_def.get(section) or {}
+                    # Flatten required/optional
+                    candidates = []
+                    for sub in ('required', 'optional'):
+                        subsec = sec.get(sub) or {}
+                        if isinstance(subsec, dict) and param_name in subsec:
+                            pd = subsec[param_name]
+                            # Look for a list of strings under common keys
+                            for key in ('choices', 'enum', 'items', 'options'):
+                                lst = pd.get(key) if isinstance(pd, dict) else None
+                                if isinstance(lst, list) and all(isinstance(x, str) for x in lst):
+                                    return lst
+                            # Handle schemas where the param is a list like [ [options...], {meta...} ]
+                            if isinstance(pd, list):
+                                if len(pd) > 0 and isinstance(pd[0], list) and all(isinstance(x, str) for x in pd[0]):
+                                    return pd[0]
+                                if all(isinstance(x, str) for x in pd):
+                                    return pd
+                            candidates.append(pd)
+                    # Some schemas list directly under the section
+                    if param_name in sec:
+                        direct = sec[param_name]
+                        if isinstance(direct, list):
+                            if len(direct) > 0 and isinstance(direct[0], list) and all(isinstance(x, str) for x in direct[0]):
+                                return direct[0]
+                            if all(isinstance(x, str) for x in direct):
+                                return direct
+                    # Last resort: scan values for string lists
+                    for pd in candidates:
+                        if isinstance(pd, dict):
+                            for v in pd.values():
+                                if isinstance(v, list):
+                                    if len(v) > 0 and isinstance(v[0], list) and all(isinstance(x, str) for x in v[0]):
+                                        return v[0]
+                                    if all(isinstance(x, str) for x in v):
+                                        return v
+                return []
+            try:
+                nodes_section = (schema.get('nodes') or {})
+                # 1) Try exact class first
+                if class_type in nodes_section:
+                    opts = extract_from_node_def(nodes_section[class_type])
+                    if opts:
+                        return opts
+                # 2) Try common aliases if exact not found
+                aliases = {
+                    'UNETLoader': ['UNETLoader', 'UNETLoaderModelOnly', 'UnetLoader', 'UNETLoaderModel'],
+                    'LoraLoader': ['LoraLoader', 'LoraLoaderModelOnly', 'LoRALoader', 'LoraLoaderTextOnly'],
+                }
+                for alias in aliases.get(class_type, []):
+                    if alias in nodes_section:
+                        opts = extract_from_node_def(nodes_section[alias])
+                        if opts:
+                            return opts
+                # 3) Fallback: scan all nodes for this param_name and union all string lists
+                collected: List[str] = []
+                for nd in nodes_section.values():
+                    opts = extract_from_node_def(nd)
+                    if opts:
+                        # Only add if it looks like the correct param (heuristic: strings ending with .safetensors or .ckpt)
+                        if any(x.endswith(('.safetensors', '.ckpt', '.pt')) for x in opts):
+                            collected.extend(opts)
+                # De-duplicate while preserving order
+                seen = set()
+                deduped = []
+                for o in collected:
+                    if o not in seen:
+                        deduped.append(o)
+                        seen.add(o)
+                return deduped
+            except Exception:
+                return []
+
+        def best_match(value: str, options: List[str]) -> str:
+            # Normalize incoming value and compute basename
+            norm_value = (value or '').strip()
+            base = norm_value.replace('\\', '/').split('/')[-1]
+            # If options are available, try a series of matches
+            if options:
+                if norm_value in options:
+                    return norm_value
+                if base in options:
+                    return base
+                low_map = {o.lower(): o for o in options}
+                if norm_value.lower() in low_map:
+                    return low_map[norm_value.lower()]
+                if base.lower() in low_map:
+                    return low_map[base.lower()]
+                # Try suffix match
+                for o in options:
+                    if isinstance(o, str) and o.endswith(base):
+                        return o
+            # As a last-resort heuristic (when options not available or no match),
+            # prefix common model families' subfolders so server-side validation accepts them.
+            lower_base = base.lower()
+            if lower_base.startswith('wan2.1') or lower_base.startswith('wan21'):
+                return f"Wan 2.1\\{base}"
+            if lower_base.startswith('wan2.2') or lower_base.startswith('wan22') or 'wan2.2' in lower_base:
+                return f"Wan 2.2\\{base}"
+            if lower_base.startswith('qwen'):
+                return f"Qwen\\{base}"
+            if lower_base.startswith('flux'):
+                return f"Flux\\{base}"
+            if lower_base.startswith('nsfw'):
+                return f"NSFW\\{base}"
+            # Fallback to original
+            return norm_value
+
+        if isinstance(workflow, dict):
+            for nid, node in workflow.items():
+                try:
+                    class_type = node.get('class_type')
+                    inputs = node.get('inputs') or {}
+                    if not isinstance(inputs, dict):
+                        continue
+                    for pname, pval in list(inputs.items()):
+                        if not isinstance(pval, str):
+                            continue
+                        if not pname.endswith('_name'):
+                            continue
+                        allowed = get_allowed(class_type, pname)
+                        if not allowed:
+                            continue
+                        mapped = best_match(pval, allowed)
+                        if mapped != pval:
+                            print(f"[ComfyUI] Remapped {class_type}.{pname}: '{pval}' -> '{mapped}'")
+                            inputs[pname] = mapped
+                except Exception:
+                    continue
+
+
+    def _execute_workflow(self, node: nuke.Node, workflow: Dict) -> Optional[Dict]:
+        """Execute workflow on ComfyUI server"""
+        try:
+            connector = self.get_connector(node)
+
+            # Set up progress callback
+            def progress_callback(data):
+                if self.processing_active:
+                    progress_data = data.get('data', {})
+                    if 'value' in progress_data and 'max' in progress_data:
+                        progress = (progress_data['value'] / progress_data['max']) * 100
+                        message = progress_data.get('node', 'Processing...')
+                        nuke.executeInMainThread(
+                            lambda: self.update_progress(node, 40 + progress * 0.4, message)
+                        )
+
+            # Queue workflow
+            prompt_id = connector.queue_prompt(workflow, progress_callback)
+            if not prompt_id:
+                return None
+
+            # Wait for completion
+            result = connector.wait_for_completion(prompt_id)
+            return result
+
+        except Exception as e:
+            self.log_error(node, f"Error executing workflow: {str(e)}")
+            return None
+
+    def _process_results(self, node: nuke.Node, result: Dict, frame: int = None):
+        """Process and integrate results back into Nuke"""
+        try:
+            if not result or 'outputs' not in result:
+                self.update_status(node, "No outputs in result", True)
+                return
+
+            # Find output files (images/videos/gifs); fall back to any list with filename
+            file_entries = []
+            for node_id, node_outputs in result['outputs'].items():
+                if isinstance(node_outputs, dict):
+                    for key in ('images', 'videos', 'gifs', 'files'):
+                        if key in node_outputs and isinstance(node_outputs[key], list):
+                            for info in node_outputs[key]:
+                                if isinstance(info, dict) and 'filename' in info:
+                                    file_entries.append(info)
+                    # Generic fallback: scan any list fields for dicts with filename
+                    for v in node_outputs.values():
+                        if isinstance(v, list):
+                            for info in v:
+                                if isinstance(info, dict) and 'filename' in info:
+                                    file_entries.append(info)
+
+            if not file_entries:
+                self.update_status(node, "No output images found", True)
+                return
+
+            # Download and import first file
+            connector = self.get_connector(node)
+            image_converter = self.get_image_converter(node)
+
+            first_file = file_entries[0]
+            filename = first_file.get('filename')
+            subfolder = first_file.get('subfolder', '')
+            folder_type = first_file.get('type', 'output')
+
+            if filename:
+                # Download file (image or video)
+                file_data = connector.download_image(filename, subfolder)
+                if file_data:
+                    # Use script-relative output directory
+                    dest_dir = self._get_script_output_directory()
+                    if not dest_dir:
+                        self.update_status(node, "Please save your Nuke script first", True)
+                        return
+
+                    # Build deterministic filename
+                    base, ext = os.path.splitext(filename)
+                    if not ext:
+                        ext = '.png'
+                    frame_tag = frame if isinstance(frame, int) else 'cur'
+                    safe_base = os.path.basename(base) or 'comfyui_result'
+                    dest_path = os.path.join(dest_dir, f"{safe_base}_{frame_tag}{ext}")
+
+                    # Write file (overwrite if exists)
+                    try:
+                        with open(dest_path, 'wb') as f:
+                            f.write(file_data)
+                    except Exception as _e:
+                        print(f"[ComfyUI] Error writing result file '{dest_path}': {_e}")
+                        return
+
+                    # Import into Nuke via Read node (works for images and videos if supported)
+                    def _import_to_nuke():
+                        output_colorspace = node['output_colorspace'].value()
+                        result = image_converter.comfy_to_nuke_image(
+                            dest_path, None, output_colorspace
+                        )
+                        if result:
+                            self._update_output_node(node, result)
+                            node['result_path'].setValue(dest_path.replace('\\', '/'))
+                            info_ext = os.path.splitext(filename)[1]
+                            result_info = f"Frame: {frame or 'Current'}\n"
+                            result_info += f"Format: {info_ext}\n"
+                            result_info += f"File: {filename}"
+                            node['result_info'].setValue(result_info)
+                        return result
+
+                    try:
+                        result_node = nuke.executeInMainThreadWithResult(_import_to_nuke)
+                    except Exception:
+                        result_node = None
+
+                    if result_node:
+                        self.result_node = result_node
+
+        except Exception as e:
+            self.log_error(node, f"Error processing results: {str(e)}")
+
+    def _update_output_node(self, node: nuke.Node, result_node: nuke.Node):
+        """Update the internal output node to use ComfyUI result"""
+        try:
+            if node['replace_input'].value():
+                with node:
+                    # Find the Output node
+                    output_node = None
+                    for n in nuke.allNodes():
+                        if n.Class() == 'Output':
+                            output_node = n
+                            break
+
+                    if output_node and result_node:
+                        # Disconnect current input and connect result
+                        output_node.setInput(0, result_node)
+
+        except Exception as e:
+            self.log_error(node, f"Error updating output: {str(e)}")
+
+    def _process_single_frame_sync(self, node: nuke.Node, frame: int) -> bool:
+        """Process single frame synchronously (for batch processing).
+
+        Returns True on success, False on failure.
+        """
+        try:
+            # Check if script is saved first
+            output_dir = self._get_script_output_directory()
+            if not output_dir:
+                self.update_status(node, "Please save your Nuke script first", True)
+                return False
+
+            # Determine if selected workflow actually requires image inputs
+            workflow_name = node['workflow_name'].value()
+            workflow_manager = self.get_workflow_manager(node)
+            needs_image = workflow_manager.workflow_requires_image(workflow_name) if workflow_name else False
+
+            input_paths: List[str] = []
+            mask_paths: List[Optional[str]] = []
+
+            if needs_image:
+                # Collect all connected inputs
+                sources = self._get_connected_inputs(node)
+                if not sources:
+                    self.update_status(node, "No input connected (workflow requires image)", True)
+                    return False
+
+                # Convert each connected input to image file(s)
+                image_converter = self.get_image_converter(node)
+                input_format = node['input_format'].value().lower()
+                input_colorspace = node['input_colorspace'].value()
+
+                for idx, src in enumerate(sources):
+                    try:
+                        p = nuke.executeInMainThreadWithResult(
+                            lambda s=src: image_converter.nuke_to_comfy_image(s, frame, input_format, input_colorspace)
+                        )
+                    except Exception:
+                        p = None
+                    if not p:
+                        self.update_status(node, f"Failed to convert input image {idx+1}", True)
+                        return False
+                    input_paths.append(p)
+
+                    if node['send_alpha'].value():
+                        try:
+                            m = nuke.executeInMainThreadWithResult(
+                                lambda s=src: image_converter.extract_alpha_mask(s, frame)
+                            )
+                        except Exception:
+                            m = None
+                        mask_paths.append(m)
+                    else:
+                        mask_paths.append(None)
+
+            # Prepare workflow
+            workflow = self._prepare_workflow(node, input_paths, mask_paths)
+            if not workflow:
+                self.update_status(node, "Failed to prepare workflow", True)
+                return False
+
+            # Execute workflow
+            result = self._execute_workflow(node, workflow)
+            if not result:
+                self.update_status(node, "Workflow execution failed", True)
+                return False
+
+            # Process results
+            self._process_results(node, result, frame)
+            return True
+
+        except Exception as e:
+            self.update_status(node, f"Error processing frame {frame}: {str(e)}", True)
+            return False
+
+    def _process_sequence(self, node: nuke.Node, start_frame: int, end_frame: int):
+        """Process frame sequence - each frame processed individually.
+
+        Loops through all frames from start to end, processing each one
+        through the ComfyUI workflow and saving results to the comfyui folder.
+        """
+        total_frames = end_frame - start_frame + 1
+
+        for i, frame in enumerate(range(start_frame, end_frame + 1)):
+            if not self.processing_active:
+                self.update_status(node, "Processing cancelled")
+                break
+
+            progress = (i / total_frames) * 100
+            self.update_progress(node, progress, f"Processing frame {frame} of {end_frame}")
+            self.update_status(node, f"Processing frame {frame}/{end_frame}")
+
+            success = self._process_single_frame_sync(node, frame)
+            if not success:
+                self.update_status(node, f"Failed on frame {frame}", True)
+                break
+
+        self.update_progress(node, 100, "Sequence complete")
+
+    def _process_interpolation(self, node: nuke.Node, start_frame: int, end_frame: int):
+        """Process first-last frame interpolation.
+
+        Sends the first and last frames to ComfyUI for interpolation workflows
+        that generate intermediate frames between two keyframes.
+        """
+        # Check if script is saved first
+        output_dir = self._get_script_output_directory()
+        if not output_dir:
+            self.update_status(node, "Please save your Nuke script first", True)
+            return
+
+        workflow_name = node['workflow_name'].value()
+        workflow_manager = self.get_workflow_manager(node)
+
+        # Get connected inputs
+        sources = self._get_connected_inputs(node)
+        if not sources:
+            self.update_status(node, "No input connected for interpolation", True)
+            return
+
+        image_converter = self.get_image_converter(node)
+        input_format = node['input_format'].value().lower()
+        input_colorspace = node['input_colorspace'].value()
+
+        self.update_progress(node, 10, "Converting first frame...")
+
+        # Convert first frame
+        try:
+            first_frame_path = nuke.executeInMainThreadWithResult(
+                lambda: image_converter.nuke_to_comfy_image(sources[0], start_frame, input_format, input_colorspace)
+            )
+        except Exception:
+            first_frame_path = None
+
+        if not first_frame_path:
+            self.update_status(node, "Failed to convert first frame", True)
+            return
+
+        self.update_progress(node, 20, "Converting last frame...")
+
+        # Convert last frame
+        try:
+            last_frame_path = nuke.executeInMainThreadWithResult(
+                lambda: image_converter.nuke_to_comfy_image(sources[0], end_frame, input_format, input_colorspace)
+            )
+        except Exception:
+            last_frame_path = None
+
+        if not last_frame_path:
+            self.update_status(node, "Failed to convert last frame", True)
+            return
+
+        self.update_progress(node, 30, "Uploading images...")
+
+        # Upload both images to ComfyUI
+        connector = self.get_connector(node)
+        uploaded_names: List[str] = []
+
+        for img_path in [first_frame_path, last_frame_path]:
+            resp = connector.upload_image(img_path, subfolder="", overwrite=True)
+            name = None
+            if isinstance(resp, dict):
+                name = resp.get('name') or resp.get('filename') or resp.get('path')
+            if not name:
+                name = os.path.basename(img_path)
+            uploaded_names.append(name)
+
+        self.update_progress(node, 40, "Preparing workflow...")
+
+        # Load and prepare workflow
+        workflow = workflow_manager.load_workflow(workflow_name)
+        if not workflow:
+            self.update_status(node, "Failed to load workflow", True)
+            return
+
+        # Map uploaded images to LoadImage nodes (first 2 nodes for interpolation)
+        load_image_ids = [nid for nid, nd in workflow.items()
+                        if isinstance(nd, dict) and nd.get('class_type') == 'LoadImage']
+        try:
+            load_image_ids.sort(key=lambda x: int(x))
+        except Exception:
+            load_image_ids.sort()
+
+        for idx, nid in enumerate(load_image_ids[:2]):
+            if idx < len(uploaded_names):
+                if nid in workflow and 'inputs' in workflow[nid]:
+                    workflow[nid]['inputs']['image'] = uploaded_names[idx]
+
+        # Apply any custom parameters
+        parameter_values: Dict[str, Any] = {}
+        parameters = workflow_manager.get_workflow_parameters(workflow_name)
+        for param_key in parameters.keys():
+            enable_name = f"enable_{param_key}"
+            if node.knob(enable_name) and bool(node[enable_name].value()):
+                if node.knob(param_key):
+                    val = node[param_key].value()
+                    if isinstance(val, str):
+                        val = val.replace('\r\n', '\n').replace('\r', '\n').strip('\n')
+                    parameter_values[param_key] = val
+
+        if parameter_values:
+            workflow = workflow_manager.apply_parameters(workflow_name, parameter_values)
+
+        self.update_progress(node, 50, "Executing interpolation...")
+
+        # Execute workflow
+        result = self._execute_workflow(node, workflow)
+        if not result:
+            self.update_status(node, "Interpolation workflow failed", True)
+            return
+
+        self.update_progress(node, 90, "Processing results...")
+
+        # Process all output files (interpolation typically generates multiple frames)
+        self._process_interpolation_results(node, result, start_frame, end_frame)
+
+        self.update_progress(node, 100, "Interpolation complete")
+        self.update_status(node, f"Interpolation {start_frame}-{end_frame} complete")
+
+    def _process_interpolation_results(self, node: nuke.Node, result: Dict, start_frame: int, end_frame: int):
+        """Process and save all interpolation result frames."""
+        if not result or 'outputs' not in result:
+            self.update_status(node, "No outputs in interpolation result", True)
+            return
+
+        # Collect all output files
+        file_entries = []
+        for node_id, node_outputs in result['outputs'].items():
+            if isinstance(node_outputs, dict):
+                for key in ('images', 'videos', 'gifs', 'files'):
+                    if key in node_outputs and isinstance(node_outputs[key], list):
+                        for info in node_outputs[key]:
+                            if isinstance(info, dict) and 'filename' in info:
+                                file_entries.append(info)
+
+        if not file_entries:
+            self.update_status(node, "No output frames from interpolation", True)
+            return
+
+        connector = self.get_connector(node)
+        output_dir = self._get_script_output_directory()
+        if not output_dir:
+            return
+
+        # Download and save each frame
+        for idx, file_info in enumerate(file_entries):
+            filename = file_info.get('filename')
+            subfolder = file_info.get('subfolder', '')
+
+            if filename:
+                file_data = connector.download_image(filename, subfolder)
+                if file_data:
+                    base, ext = os.path.splitext(filename)
+                    if not ext:
+                        ext = '.png'
+                    # Name frames sequentially starting from start_frame
+                    frame_num = start_frame + idx
+                    safe_base = os.path.basename(base) or 'interpolated'
+                    dest_path = os.path.join(output_dir, f"{safe_base}_{frame_num:04d}{ext}")
+
+                    try:
+                        with open(dest_path, 'wb') as f:
+                            f.write(file_data)
+                    except Exception as e:
+                        print(f"[ComfyUI] Error saving interpolated frame: {e}")
+
+        # Import the first result as preview
+        if file_entries:
+            self._process_results(node, result, start_frame)
+
+    def _process_video(self, node: nuke.Node, start_frame: int, end_frame: int):
+        """Process as video generation.
+
+        Similar to interpolation but optimized for video generation workflows
+        that output video files (mp4, etc.) rather than image sequences.
+        """
+        # Check if script is saved first
+        output_dir = self._get_script_output_directory()
+        if not output_dir:
+            self.update_status(node, "Please save your Nuke script first", True)
+            return
+
+        workflow_name = node['workflow_name'].value()
+        workflow_manager = self.get_workflow_manager(node)
+
+        # Get connected inputs
+        sources = self._get_connected_inputs(node)
+
+        image_converter = self.get_image_converter(node)
+        input_format = node['input_format'].value().lower()
+        input_colorspace = node['input_colorspace'].value()
+
+        input_paths: List[str] = []
+        mask_paths: List[Optional[str]] = []
+
+        # For video generation, we may need to send multiple frames or just conditioning frames
+        # Check if workflow requires images
+        needs_image = workflow_manager.workflow_requires_image(workflow_name) if workflow_name else False
+
+        if needs_image and sources:
+            self.update_progress(node, 10, "Converting input frames...")
+
+            # Convert first frame as primary input (many video workflows use single image)
+            try:
+                p = nuke.executeInMainThreadWithResult(
+                    lambda: image_converter.nuke_to_comfy_image(sources[0], start_frame, input_format, input_colorspace)
+                )
+            except Exception:
+                p = None
+
+            if p:
+                input_paths.append(p)
+
+            if node['send_alpha'].value() and sources:
+                try:
+                    m = nuke.executeInMainThreadWithResult(
+                        lambda: image_converter.extract_alpha_mask(sources[0], start_frame)
+                    )
+                except Exception:
+                    m = None
+                mask_paths.append(m)
+
+        self.update_progress(node, 30, "Preparing video workflow...")
+
+        # Prepare workflow with parameters
+        workflow = self._prepare_workflow(node, input_paths, mask_paths)
+        if not workflow:
+            self.update_status(node, "Failed to prepare video workflow", True)
+            return
+
+        self.update_progress(node, 40, "Executing video generation...")
+
+        # Execute workflow
+        result = self._execute_workflow(node, workflow)
+        if not result:
+            self.update_status(node, "Video generation failed", True)
+            return
+
+        self.update_progress(node, 90, "Processing video result...")
+
+        # Process video result - look for video files specifically
+        self._process_video_results(node, result)
+
+        self.update_progress(node, 100, "Video generation complete")
+        self.update_status(node, "Video generation complete")
+
+    def _process_video_results(self, node: nuke.Node, result: Dict):
+        """Process and save video generation results."""
+        if not result or 'outputs' not in result:
+            self.update_status(node, "No outputs in video result", True)
+            return
+
+        # Collect all output files, prioritizing videos
+        file_entries = []
+        for node_id, node_outputs in result['outputs'].items():
+            if isinstance(node_outputs, dict):
+                # Check for videos first
+                for key in ('videos', 'gifs', 'images', 'files'):
+                    if key in node_outputs and isinstance(node_outputs[key], list):
+                        for info in node_outputs[key]:
+                            if isinstance(info, dict) and 'filename' in info:
+                                file_entries.append(info)
+
+        if not file_entries:
+            self.update_status(node, "No output files from video generation", True)
+            return
+
+        connector = self.get_connector(node)
+        output_dir = self._get_script_output_directory()
+        if not output_dir:
+            return
+
+        image_converter = self.get_image_converter(node)
+
+        # Download and save each output file
+        for file_info in file_entries:
+            filename = file_info.get('filename')
+            subfolder = file_info.get('subfolder', '')
+
+            if filename:
+                file_data = connector.download_image(filename, subfolder)
+                if file_data:
+                    base, ext = os.path.splitext(filename)
+                    if not ext:
+                        ext = '.mp4'  # Default to mp4 for video
+                    safe_base = os.path.basename(base) or 'video_result'
+                    dest_path = os.path.join(output_dir, f"{safe_base}{ext}")
+
+                    try:
+                        with open(dest_path, 'wb') as f:
+                            f.write(file_data)
+
+                        # Update node with result path
+                        def _update_result():
+                            node['result_path'].setValue(dest_path.replace('\\', '/'))
+                            result_info = f"Video: {filename}\n"
+                            result_info += f"Format: {ext}\n"
+                            result_info += f"Path: {dest_path}"
+                            node['result_info'].setValue(result_info)
+
+                        nuke.executeInMainThread(_update_result)
+
+                        self.update_status(node, f"Video saved: {os.path.basename(dest_path)}")
+
+                    except Exception as e:
+                        print(f"[ComfyUI] Error saving video: {e}")
+                        self.update_status(node, f"Error saving video: {e}", True)
+
+    @staticmethod
+    def load_parameters_callback(node: nuke.Node):
+        """Callback for load parameters button"""
+        try:
+            instance = ComfyUIProcessNode()
+            instance.load_parameters(node)
+        except Exception as e:
+            print(f"[ComfyUI] Error loading parameters: {str(e)}")
+
+    @staticmethod
+    def process_callback(node: nuke.Node):
+        """Callback for process button"""
+        try:
+            instance = ComfyUIProcessNode()
+            instance.process_current_frame(node)
+        except Exception as e:
+            print(f"[ComfyUI] Error starting process: {str(e)}")
+
+    @staticmethod
+    def process_range_callback(node: nuke.Node):
+        """Callback for process range button"""
+        try:
+            instance = ComfyUIProcessNode()
+            instance.process_frame_range(node)
+        except Exception as e:
+            print(f"[ComfyUI] Error starting range process: {str(e)}")
+
+    @staticmethod
+    def stop_callback(node: nuke.Node):
+        """Callback for stop button"""
+        try:
+            instance = ComfyUIProcessNode()
+            instance.stop_processing(node)
+        except Exception as e:
+            print(f"[ComfyUI] Error stopping process: {str(e)}")
+
+    @staticmethod
+    def knob_changed_callback(node: nuke.Node):
+        """Handle knob changes"""
+        try:
+            knob = nuke.thisKnob()
+            if not knob:
+                return
+
+            instance = ComfyUIProcessNode()
+
+            if knob.name() == 'workflow_dir':
+                instance.refresh_workflows(node)
+            elif knob.name() == 'workflow_name':
+                # Auto-load parameters when workflow changes
+                if node['workflow_name'].value():
+                    instance.load_parameters(node)
+
+        except Exception as e:
+            print(f"Error in knob changed callback: {str(e)}")

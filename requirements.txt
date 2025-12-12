@@ -1,0 +1,37 @@
+# NukeComfy Plugin Requirements
+# Install these packages in your Python environment
+
+# HTTP requests for ComfyUI API communication
+requests>=2.25.0
+
+# WebSocket client for real-time progress monitoring
+websocket-client>=1.0.0
+
+# JSON handling (built-in, but listed for completeness)
+# json
+
+# Threading and queue (built-in)
+# threading
+# queue
+
+# File operations (built-in)
+# os
+# shutil
+# tempfile
+# glob
+
+# Path handling (built-in)
+# pathlib
+
+# Regular expressions (built-in)
+# re
+
+# Time operations (built-in)
+# time
+
+# UUID generation (built-in)
+# uuid
+
+# Note: PySide6 is typically included with Nuke 16+
+# If not available, you may need to install it separately
+# PySide6>=6.0.0
