@@ -181,8 +181,9 @@ https://github.com/your-repo/nukecomfy
 """
     nuke.message(message.strip())
 
-# Keep a module-level reference so the dialog doesn't get GC'd
+# Keep module-level references so dialogs don't get GC'd
 _settings_dialog_ref = None
+_queue_manager_ref = None
 
 def show_settings_dialog():
     """Show plugin settings dialog (non-modal, persistent)"""
@@ -208,6 +209,29 @@ def show_settings_dialog():
         import traceback
         traceback.print_exc()
 
+def show_queue_manager():
+    """Show job queue manager dialog (non-modal, persistent)"""
+    global _queue_manager_ref
+    try:
+        from NukeComfy.ui.queue_manager import QueueManagerDialog
+        try:
+            from PySide6 import QtCore
+        except Exception:
+            QtCore = None
+        if _queue_manager_ref is None or not _queue_manager_ref.isVisible():
+            _queue_manager_ref = QueueManagerDialog()
+            if QtCore is not None:
+                _queue_manager_ref.setAttribute(QtCore.Qt.WA_DeleteOnClose, False)
+        _queue_manager_ref.show()
+        try:
+            _queue_manager_ref.raise_(); _queue_manager_ref.activateWindow()
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"Error opening queue manager: {e}")
+        import traceback
+        traceback.print_exc()
+
 # Add nodes to the node menu
 def add_to_node_menu():
     """Add ComfyUI nodes to Nuke's node creation menu"""
@@ -229,17 +253,23 @@ def add_to_node_menu():
 # Add to main menu bar
 def add_to_main_menu():
     """Add ComfyUI menu to Nuke's main menu bar"""
-    
+
     main_menu = nuke.menu('Nuke')
     comfy_menu = main_menu.addMenu('ComfyUI')
-    
+
     # Node creation shortcuts
     nodes_submenu = comfy_menu.addMenu('Create Node')
     nodes_submenu.addCommand('Controller', create_comfyui_controller)
     nodes_submenu.addCommand('Process', create_comfyui_process)
-    
+
     comfy_menu.addSeparator()
-    
+
+    # Job queue manager
+    comfy_menu.addCommand('Queue Manager...', show_queue_manager,
+                         tooltip='Manage ComfyUI job queue')
+
+    comfy_menu.addSeparator()
+
     # Plugin management
     comfy_menu.addCommand('Settings...', show_settings_dialog)
     comfy_menu.addCommand('About...', show_about_dialog)

@@ -14,6 +14,8 @@ import os
 import json
 import threading
 import time
+import re
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 from .base_node import BaseComfyUINode
 
@@ -44,6 +46,191 @@ class ComfyUIProcessNode(BaseComfyUINode):
         output_dir = os.path.join(script_dir, 'comfyui')
         os.makedirs(output_dir, exist_ok=True)
         return output_dir
+
+    def _sanitize_filename(self, name: str) -> str:
+        """Sanitize a string for use in filenames.
+
+        Removes or replaces characters that are invalid in filenames.
+        """
+        if not name:
+            return 'output'
+        # Replace spaces and special chars with underscores
+        sanitized = re.sub(r'[<>:"/\\|?*\s]+', '_', name)
+        # Remove leading/trailing underscores and dots
+        sanitized = sanitized.strip('_.')
+        # Limit length
+        if len(sanitized) > 50:
+            sanitized = sanitized[:50]
+        return sanitized or 'output'
+
+    def _get_seed_value(self, node: nuke.Node) -> int:
+        """Extract seed value from workflow parameters if available."""
+        try:
+            # Look for common seed parameter names
+            for seed_name in ['seed', 'noise_seed', 'random_seed']:
+                if node.knob(seed_name):
+                    return int(node[seed_name].value())
+            # Check dynamic parameters for seed
+            workflow_name = node['workflow_name'].value() if node.knob('workflow_name') else ''
+            if workflow_name:
+                workflow_manager = self.get_workflow_manager(node)
+                params = workflow_manager.get_workflow_parameters(workflow_name)
+                for param_key in params.keys():
+                    if 'seed' in param_key.lower():
+                        if node.knob(param_key):
+                            return int(node[param_key].value())
+        except Exception:
+            pass
+        return 0
+
+    def _build_output_filename(self, node: nuke.Node, frame: int, ext: str) -> str:
+        """Build output filename from pattern with token replacement.
+
+        Args:
+            node: The Nuke node with output settings
+            frame: The frame number
+            ext: The file extension (including dot, e.g., '.png')
+
+        Returns:
+            The constructed filename (without path)
+        """
+        pattern = node['output_pattern'].value() if node.knob('output_pattern') else '[workflow]_[frame]'
+        if not pattern:
+            pattern = '[workflow]_[frame]'
+
+        workflow_name = node['workflow_name'].value() if node.knob('workflow_name') else 'output'
+        version = node['version'].value() if node.knob('version') else 1
+
+        # Build token replacement dictionary
+        tokens = {
+            '[workflow]': self._sanitize_filename(workflow_name),
+            '[frame]': f'{frame:04d}',
+            '[date]': datetime.now().strftime('%Y%m%d'),
+            '[time]': datetime.now().strftime('%H%M%S'),
+            '[version]': f'{version:03d}',
+            '[seed]': str(self._get_seed_value(node)),
+        }
+
+        # Replace all tokens
+        result = pattern
+        for token, value in tokens.items():
+            result = result.replace(token, value)
+
+        # Sanitize the final result
+        result = self._sanitize_filename(result)
+
+        return f"{result}{ext}"
+
+    def _get_full_output_path(self, node: nuke.Node, frame: int, ext: str) -> Optional[str]:
+        """Get the full output path including subdirectory.
+
+        Args:
+            node: The Nuke node with output settings
+            frame: The frame number
+            ext: The file extension (including dot)
+
+        Returns:
+            Full path to the output file, or None if script is unsaved
+        """
+        base_dir = self._get_script_output_directory()
+        if not base_dir:
+            return None
+
+        # Check for subdirectory
+        subdir = node['output_subdir'].value() if node.knob('output_subdir') else ''
+        if subdir:
+            subdir = self._sanitize_filename(subdir)
+            output_dir = os.path.join(base_dir, subdir)
+            os.makedirs(output_dir, exist_ok=True)
+        else:
+            output_dir = base_dir
+
+        filename = self._build_output_filename(node, frame, ext)
+        return os.path.join(output_dir, filename)
+
+    def _get_versions_file_path(self, node: nuke.Node) -> Optional[str]:
+        """Get path to the versions.json metadata file."""
+        base_dir = self._get_script_output_directory()
+        if not base_dir:
+            return None
+        return os.path.join(base_dir, 'versions.json')
+
+    def _load_version_metadata(self, node: nuke.Node) -> dict:
+        """Load existing version metadata from versions.json."""
+        versions_file = self._get_versions_file_path(node)
+        if not versions_file or not os.path.exists(versions_file):
+            return {'versions': []}
+        try:
+            with open(versions_file, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {'versions': []}
+
+    def _save_version_metadata(self, node: nuke.Node, frames: List[int], output_files: List[str]):
+        """Save version metadata after successful render.
+
+        Args:
+            node: The Nuke node with settings
+            frames: List of frame numbers that were rendered
+            output_files: List of output file paths
+        """
+        versions_file = self._get_versions_file_path(node)
+        if not versions_file:
+            return
+
+        # Load existing metadata
+        metadata = self._load_version_metadata(node)
+
+        # Build new version entry
+        workflow_name = node['workflow_name'].value() if node.knob('workflow_name') else 'unknown'
+        version = node['version'].value() if node.knob('version') else 1
+
+        # Collect parameter values that were used
+        parameters = {}
+        try:
+            workflow_manager = self.get_workflow_manager(node)
+            param_defs = workflow_manager.get_workflow_parameters(workflow_name)
+            for param_key in param_defs.keys():
+                enable_name = f"enable_{param_key}"
+                if node.knob(enable_name) and bool(node[enable_name].value()):
+                    if node.knob(param_key):
+                        val = node[param_key].value()
+                        # Convert to JSON-serializable types
+                        if isinstance(val, (int, float, str, bool)):
+                            parameters[param_key] = val
+                        else:
+                            parameters[param_key] = str(val)
+        except Exception:
+            pass
+
+        version_entry = {
+            'version': version,
+            'timestamp': datetime.now().isoformat(),
+            'workflow': workflow_name,
+            'frames': frames,
+            'parameters': parameters,
+            'outputs': [os.path.basename(f) for f in output_files]
+        }
+
+        metadata['versions'].append(version_entry)
+
+        # Save updated metadata
+        try:
+            with open(versions_file, 'w', encoding='utf-8') as f:
+                json.dump(metadata, f, indent=2)
+        except Exception as e:
+            print(f"[ComfyUI] Error saving version metadata: {e}")
+
+    def _increment_version(self, node: nuke.Node):
+        """Increment the version number if auto-increment is enabled."""
+        try:
+            if node.knob('auto_version') and node['auto_version'].value():
+                current_version = node['version'].value() if node.knob('version') else 1
+                def _update_version():
+                    node['version'].setValue(current_version + 1)
+                nuke.executeInMainThread(_update_version)
+        except Exception as e:
+            print(f"[ComfyUI] Error incrementing version: {e}")
 
     @classmethod
     def create_node(cls) -> nuke.Node:
@@ -129,8 +316,40 @@ class ComfyUIProcessNode(BaseComfyUINode):
         output_colorspace_knob.setValue('sRGB')
         node.addKnob(output_colorspace_knob)
 
-        # Output directory is now automatically set to <script_dir>/comfyui/
-        # No manual output_dir knob needed
+        # Output Naming section
+        node.addKnob(nuke.Text_Knob('output_naming_label', '', '<b>Output Naming</b>'))
+
+        output_pattern_knob = nuke.String_Knob('output_pattern', 'Filename Pattern')
+        output_pattern_knob.setValue('[workflow]_[frame]')
+        output_pattern_knob.setTooltip(
+            'Output filename pattern. Available tokens:\n'
+            '[workflow] - Workflow name\n'
+            '[frame] - Frame number (4 digits)\n'
+            '[date] - Date (YYYYMMDD)\n'
+            '[time] - Time (HHMMSS)\n'
+            '[version] - Version number (3 digits)\n'
+            '[seed] - Seed value from workflow\n'
+            'Example: myshot_[workflow]_v[version]_[frame]'
+        )
+        node.addKnob(output_pattern_knob)
+
+        output_subdir_knob = nuke.String_Knob('output_subdir', 'Subdirectory')
+        output_subdir_knob.setTooltip('Subdirectory under comfyui/ folder (optional)')
+        node.addKnob(output_subdir_knob)
+
+        # Version tracking
+        node.addKnob(nuke.Text_Knob('version_label', '', '<b>Versioning</b>'))
+
+        version_knob = nuke.Int_Knob('version', 'Version')
+        version_knob.setValue(1)
+        version_knob.setTooltip('Output version number')
+        node.addKnob(version_knob)
+
+        auto_version_knob = nuke.Boolean_Knob('auto_version', 'Auto-increment')
+        auto_version_knob.setValue(True)
+        auto_version_knob.setTooltip('Automatically increment version after each render')
+        auto_version_knob.setFlag(nuke.STARTLINE)
+        node.addKnob(auto_version_knob)
 
         replace_input_knob = nuke.Boolean_Knob('replace_input', 'Replace Input', True)
         replace_input_knob.setTooltip('Replace input with ComfyUI result')
@@ -790,8 +1009,17 @@ class ComfyUIProcessNode(BaseComfyUINode):
             self.log_error(node, f"Error executing workflow: {str(e)}")
             return None
 
-    def _process_results(self, node: nuke.Node, result: Dict, frame: int = None):
-        """Process and integrate results back into Nuke"""
+    def _process_results(self, node: nuke.Node, result: Dict, frame: int = None,
+                         save_metadata: bool = True, increment_version: bool = True):
+        """Process and integrate results back into Nuke.
+
+        Args:
+            node: The Nuke node with settings
+            result: The result dictionary from ComfyUI
+            frame: The frame number (uses current frame indicator if None)
+            save_metadata: Whether to save version metadata
+            increment_version: Whether to increment version after success
+        """
         try:
             if not result or 'outputs' not in result:
                 self.update_status(node, "No outputs in result", True)
@@ -830,19 +1058,18 @@ class ComfyUIProcessNode(BaseComfyUINode):
                 # Download file (image or video)
                 file_data = connector.download_image(filename, subfolder)
                 if file_data:
-                    # Use script-relative output directory
-                    dest_dir = self._get_script_output_directory()
-                    if not dest_dir:
-                        self.update_status(node, "Please save your Nuke script first", True)
-                        return
-
-                    # Build deterministic filename
+                    # Get extension from original file
                     base, ext = os.path.splitext(filename)
                     if not ext:
                         ext = '.png'
-                    frame_tag = frame if isinstance(frame, int) else 'cur'
-                    safe_base = os.path.basename(base) or 'comfyui_result'
-                    dest_path = os.path.join(dest_dir, f"{safe_base}_{frame_tag}{ext}")
+
+                    # Use custom filename pattern
+                    frame_num = frame if isinstance(frame, int) else int(nuke.frame())
+                    dest_path = self._get_full_output_path(node, frame_num, ext)
+
+                    if not dest_path:
+                        self.update_status(node, "Please save your Nuke script first", True)
+                        return
 
                     # Write file (overwrite if exists)
                     try:
@@ -851,6 +1078,10 @@ class ComfyUIProcessNode(BaseComfyUINode):
                     except Exception as _e:
                         print(f"[ComfyUI] Error writing result file '{dest_path}': {_e}")
                         return
+
+                    # Track output for version metadata
+                    output_files = [dest_path]
+                    frames_processed = [frame_num]
 
                     # Import into Nuke via Read node (works for images and videos if supported)
                     def _import_to_nuke():
@@ -861,10 +1092,11 @@ class ComfyUIProcessNode(BaseComfyUINode):
                         if result:
                             self._update_output_node(node, result)
                             node['result_path'].setValue(dest_path.replace('\\', '/'))
-                            info_ext = os.path.splitext(filename)[1]
-                            result_info = f"Frame: {frame or 'Current'}\n"
-                            result_info += f"Format: {info_ext}\n"
-                            result_info += f"File: {filename}"
+                            version = node['version'].value() if node.knob('version') else 1
+                            result_info = f"Frame: {frame_num}\n"
+                            result_info += f"Version: {version}\n"
+                            result_info += f"Format: {ext}\n"
+                            result_info += f"File: {os.path.basename(dest_path)}"
                             node['result_info'].setValue(result_info)
                         return result
 
@@ -875,6 +1107,12 @@ class ComfyUIProcessNode(BaseComfyUINode):
 
                     if result_node:
                         self.result_node = result_node
+
+                    # Save version metadata and increment version on success
+                    if save_metadata:
+                        self._save_version_metadata(node, frames_processed, output_files)
+                    if increment_version:
+                        self._increment_version(node)
 
         except Exception as e:
             self.log_error(node, f"Error processing results: {str(e)}")
@@ -898,17 +1136,26 @@ class ComfyUIProcessNode(BaseComfyUINode):
         except Exception as e:
             self.log_error(node, f"Error updating output: {str(e)}")
 
-    def _process_single_frame_sync(self, node: nuke.Node, frame: int) -> bool:
+    def _process_single_frame_sync(self, node: nuke.Node, frame: int,
+                                    save_metadata: bool = True,
+                                    increment_version: bool = True) -> Tuple[bool, Optional[str]]:
         """Process single frame synchronously (for batch processing).
 
-        Returns True on success, False on failure.
+        Args:
+            node: The Nuke node
+            frame: Frame number to process
+            save_metadata: Whether to save version metadata after this frame
+            increment_version: Whether to increment version after this frame
+
+        Returns:
+            Tuple of (success: bool, output_path: Optional[str])
         """
         try:
             # Check if script is saved first
             output_dir = self._get_script_output_directory()
             if not output_dir:
                 self.update_status(node, "Please save your Nuke script first", True)
-                return False
+                return False, None
 
             # Determine if selected workflow actually requires image inputs
             workflow_name = node['workflow_name'].value()
@@ -923,7 +1170,7 @@ class ComfyUIProcessNode(BaseComfyUINode):
                 sources = self._get_connected_inputs(node)
                 if not sources:
                     self.update_status(node, "No input connected (workflow requires image)", True)
-                    return False
+                    return False, None
 
                 # Convert each connected input to image file(s)
                 image_converter = self.get_image_converter(node)
@@ -939,7 +1186,7 @@ class ComfyUIProcessNode(BaseComfyUINode):
                         p = None
                     if not p:
                         self.update_status(node, f"Failed to convert input image {idx+1}", True)
-                        return False
+                        return False, None
                     input_paths.append(p)
 
                     if node['send_alpha'].value():
@@ -957,29 +1204,38 @@ class ComfyUIProcessNode(BaseComfyUINode):
             workflow = self._prepare_workflow(node, input_paths, mask_paths)
             if not workflow:
                 self.update_status(node, "Failed to prepare workflow", True)
-                return False
+                return False, None
 
             # Execute workflow
             result = self._execute_workflow(node, workflow)
             if not result:
                 self.update_status(node, "Workflow execution failed", True)
-                return False
+                return False, None
+
+            # Get expected output path for tracking
+            ext = '.' + (node['output_format'].value().lower() if node.knob('output_format') else 'png')
+            output_path = self._get_full_output_path(node, frame, ext)
 
             # Process results
-            self._process_results(node, result, frame)
-            return True
+            self._process_results(node, result, frame,
+                                save_metadata=save_metadata,
+                                increment_version=increment_version)
+            return True, output_path
 
         except Exception as e:
             self.update_status(node, f"Error processing frame {frame}: {str(e)}", True)
-            return False
+            return False, None
 
     def _process_sequence(self, node: nuke.Node, start_frame: int, end_frame: int):
         """Process frame sequence - each frame processed individually.
 
         Loops through all frames from start to end, processing each one
         through the ComfyUI workflow and saving results to the comfyui folder.
+        Version is only incremented once at the end of the sequence.
         """
         total_frames = end_frame - start_frame + 1
+        frames_processed: List[int] = []
+        output_files: List[str] = []
 
         for i, frame in enumerate(range(start_frame, end_frame + 1)):
             if not self.processing_active:
@@ -990,10 +1246,22 @@ class ComfyUIProcessNode(BaseComfyUINode):
             self.update_progress(node, progress, f"Processing frame {frame} of {end_frame}")
             self.update_status(node, f"Processing frame {frame}/{end_frame}")
 
-            success = self._process_single_frame_sync(node, frame)
+            # Don't save metadata or increment version per-frame
+            success, output_path = self._process_single_frame_sync(
+                node, frame, save_metadata=False, increment_version=False
+            )
             if not success:
                 self.update_status(node, f"Failed on frame {frame}", True)
                 break
+
+            frames_processed.append(frame)
+            if output_path:
+                output_files.append(output_path)
+
+        # Save version metadata and increment version once at the end
+        if frames_processed:
+            self._save_version_metadata(node, frames_processed, output_files)
+            self._increment_version(node)
 
         self.update_progress(node, 100, "Sequence complete")
 
@@ -1138,11 +1406,10 @@ class ComfyUIProcessNode(BaseComfyUINode):
             return
 
         connector = self.get_connector(node)
-        output_dir = self._get_script_output_directory()
-        if not output_dir:
-            return
+        frames_processed: List[int] = []
+        output_files: List[str] = []
 
-        # Download and save each frame
+        # Download and save each frame using custom filename pattern
         for idx, file_info in enumerate(file_entries):
             filename = file_info.get('filename')
             subfolder = file_info.get('subfolder', '')
@@ -1155,18 +1422,28 @@ class ComfyUIProcessNode(BaseComfyUINode):
                         ext = '.png'
                     # Name frames sequentially starting from start_frame
                     frame_num = start_frame + idx
-                    safe_base = os.path.basename(base) or 'interpolated'
-                    dest_path = os.path.join(output_dir, f"{safe_base}_{frame_num:04d}{ext}")
+                    dest_path = self._get_full_output_path(node, frame_num, ext)
+
+                    if not dest_path:
+                        continue
 
                     try:
                         with open(dest_path, 'wb') as f:
                             f.write(file_data)
+                        frames_processed.append(frame_num)
+                        output_files.append(dest_path)
                     except Exception as e:
                         print(f"[ComfyUI] Error saving interpolated frame: {e}")
 
-        # Import the first result as preview
+        # Save version metadata and increment version
+        if frames_processed:
+            self._save_version_metadata(node, frames_processed, output_files)
+            self._increment_version(node)
+
+        # Import the first result as preview (without saving metadata again)
         if file_entries:
-            self._process_results(node, result, start_frame)
+            self._process_results(node, result, start_frame,
+                                save_metadata=False, increment_version=False)
 
     def _process_video(self, node: nuke.Node, start_frame: int, end_frame: int):
         """Process as video generation.
@@ -1266,13 +1543,9 @@ class ComfyUIProcessNode(BaseComfyUINode):
             return
 
         connector = self.get_connector(node)
-        output_dir = self._get_script_output_directory()
-        if not output_dir:
-            return
+        output_files: List[str] = []
 
-        image_converter = self.get_image_converter(node)
-
-        # Download and save each output file
+        # Download and save each output file using custom filename pattern
         for file_info in file_entries:
             filename = file_info.get('filename')
             subfolder = file_info.get('subfolder', '')
@@ -1283,17 +1556,24 @@ class ComfyUIProcessNode(BaseComfyUINode):
                     base, ext = os.path.splitext(filename)
                     if not ext:
                         ext = '.mp4'  # Default to mp4 for video
-                    safe_base = os.path.basename(base) or 'video_result'
-                    dest_path = os.path.join(output_dir, f"{safe_base}{ext}")
+
+                    # Use frame 0 for video (single file output)
+                    dest_path = self._get_full_output_path(node, 0, ext)
+                    if not dest_path:
+                        self.update_status(node, "Please save your Nuke script first", True)
+                        return
 
                     try:
                         with open(dest_path, 'wb') as f:
                             f.write(file_data)
+                        output_files.append(dest_path)
 
                         # Update node with result path
+                        version = node['version'].value() if node.knob('version') else 1
                         def _update_result():
                             node['result_path'].setValue(dest_path.replace('\\', '/'))
-                            result_info = f"Video: {filename}\n"
+                            result_info = f"Video: {os.path.basename(dest_path)}\n"
+                            result_info += f"Version: {version}\n"
                             result_info += f"Format: {ext}\n"
                             result_info += f"Path: {dest_path}"
                             node['result_info'].setValue(result_info)
@@ -1305,6 +1585,11 @@ class ComfyUIProcessNode(BaseComfyUINode):
                     except Exception as e:
                         print(f"[ComfyUI] Error saving video: {e}")
                         self.update_status(node, f"Error saving video: {e}", True)
+
+        # Save version metadata and increment version
+        if output_files:
+            self._save_version_metadata(node, [0], output_files)
+            self._increment_version(node)
 
     @staticmethod
     def load_parameters_callback(node: nuke.Node):

@@ -296,36 +296,47 @@ class ComfyUIConnector:
         return None
 
     def upload_image(self, image_path: str, subfolder: str = "", overwrite: bool = False) -> Optional[Dict]:
-        """Upload image to ComfyUI server"""
-        try:
-            with open(image_path, 'rb') as f:
-                files = {
-                    'image': (os.path.basename(image_path), f, 'image/png'),
-                    'subfolder': (None, subfolder),
-                    'overwrite': (None, str(overwrite).lower())
-                }
-                response = self.session.post(f"{self.server_url}/upload/image",
-                                           files=files, timeout=self.timeout)
-                if response.status_code == 200:
-                    return response.json()
-        except Exception as e:
-            print(f"Failed to upload image: {e}")
+        """Upload image to ComfyUI server with retry logic."""
+        last_error = None
+        for attempt in range(self.max_retries):
+            try:
+                with open(image_path, 'rb') as f:
+                    files = {
+                        'image': (os.path.basename(image_path), f, 'image/png'),
+                        'subfolder': (None, subfolder),
+                        'overwrite': (None, str(overwrite).lower())
+                    }
+                    response = self.session.post(f"{self.server_url}/upload/image",
+                                               files=files, timeout=self.timeout)
+                    if response.status_code == 200:
+                        return response.json()
+                    if response.status_code < 500:
+                        # Client error - don't retry
+                        print(f"[ComfyUI] Upload failed: HTTP {response.status_code}")
+                        return None
+                    last_error = f"HTTP {response.status_code}"
+            except Exception as e:
+                last_error = str(e)
+
+            if attempt < self.max_retries - 1:
+                wait_time = self.DEFAULT_RETRY_DELAY * (self.DEFAULT_RETRY_BACKOFF ** attempt)
+                print(f"[ComfyUI] Upload failed ({last_error}), retrying in {wait_time:.1f}s")
+                time.sleep(wait_time)
+
+        print(f"[ComfyUI] Failed to upload image after {self.max_retries} attempts: {last_error}")
         return None
 
     def download_image(self, filename: str, subfolder: str = "", folder_type: str = "output") -> Optional[bytes]:
-        """Download image from ComfyUI server"""
-        try:
-            params = {
-                'filename': filename,
-                'subfolder': subfolder,
-                'type': folder_type
-            }
-            response = self.session.get(f"{self.server_url}/view",
-                                      params=params, timeout=self.timeout)
-            if response.status_code == 200:
-                return response.content
-        except Exception as e:
-            print(f"Failed to download image: {e}")
+        """Download image from ComfyUI server with retry logic."""
+        params = {
+            'filename': filename,
+            'subfolder': subfolder,
+            'type': folder_type
+        }
+        response = self._request_with_retry('get', f"{self.server_url}/view",
+                                           params=params, timeout=self.timeout)
+        if response and response.status_code == 200:
+            return response.content
         return None
 
     def queue_prompt(self, workflow: Dict, progress_callback: Callable = None) -> Optional[str]:
@@ -505,9 +516,17 @@ class ComfyUIConnector:
                 return None
 
     def _start_progress_monitoring(self, prompt_id: str):
-        """Start WebSocket connection for progress monitoring"""
-        if not self.progress_callback or websocket is None:
+        """Start WebSocket connection for progress monitoring with full message handling."""
+        if websocket is None:
             return
+
+        # Initialize execution status
+        with self._execution_lock:
+            self.current_execution = ExecutionStatus(
+                prompt_id=prompt_id,
+                state=ExecutionState.PENDING,
+                start_time=datetime.now()
+            )
 
         def monitor_progress():
             try:
@@ -517,25 +536,137 @@ class ComfyUIConnector:
                 def on_message(ws, message):
                     try:
                         data = json_mod.loads(message)
-                        if data.get('type') == 'progress' and self.progress_callback:
-                            self.progress_callback(data)
+                        msg_type = data.get('type')
+                        msg_data = data.get('data', {})
+
+                        with self._execution_lock:
+                            if self.current_execution is None:
+                                return
+
+                            # Handle different message types
+                            if msg_type == 'status':
+                                # Queue status update
+                                queue_remaining = msg_data.get('status', {}).get('exec_info', {}).get('queue_remaining', 0)
+                                if self.status_callback:
+                                    self.status_callback({
+                                        'type': 'status',
+                                        'queue_remaining': queue_remaining,
+                                        'prompt_id': prompt_id
+                                    })
+
+                            elif msg_type == 'execution_start':
+                                # Workflow execution started
+                                self.current_execution.state = ExecutionState.RUNNING
+                                self.current_execution.start_time = datetime.now()
+                                if self.progress_callback:
+                                    self.progress_callback({
+                                        'type': 'execution_start',
+                                        'prompt_id': msg_data.get('prompt_id', prompt_id)
+                                    })
+
+                            elif msg_type == 'executing':
+                                # Node execution update
+                                node_id = msg_data.get('node')
+                                if node_id is None:
+                                    # Execution complete
+                                    self.current_execution.state = ExecutionState.COMPLETED
+                                    self.current_execution.end_time = datetime.now()
+                                    self.current_execution.progress = 100.0
+                                else:
+                                    self.current_execution.current_node = node_id
+                                    self.current_execution.state = ExecutionState.RUNNING
+
+                                if self.executing_callback:
+                                    self.executing_callback({
+                                        'type': 'executing',
+                                        'node': node_id,
+                                        'prompt_id': msg_data.get('prompt_id', prompt_id)
+                                    })
+
+                            elif msg_type == 'executed':
+                                # Node completed with outputs
+                                node_id = msg_data.get('node')
+                                output = msg_data.get('output', {})
+                                self.current_execution.nodes_completed += 1
+                                if node_id:
+                                    self.current_execution.outputs[node_id] = output
+
+                                if self.executed_callback:
+                                    self.executed_callback({
+                                        'type': 'executed',
+                                        'node': node_id,
+                                        'output': output,
+                                        'prompt_id': msg_data.get('prompt_id', prompt_id)
+                                    })
+
+                            elif msg_type == 'execution_cached':
+                                # Nodes using cached results
+                                cached_nodes = msg_data.get('nodes', [])
+                                self.current_execution.cached_nodes.extend(cached_nodes)
+                                if self.progress_callback:
+                                    self.progress_callback({
+                                        'type': 'execution_cached',
+                                        'nodes': cached_nodes,
+                                        'prompt_id': msg_data.get('prompt_id', prompt_id)
+                                    })
+
+                            elif msg_type == 'execution_error':
+                                # Error during execution
+                                self.current_execution.state = ExecutionState.FAILED
+                                self.current_execution.end_time = datetime.now()
+                                error_msg = msg_data.get('exception_message', 'Unknown error')
+                                self.current_execution.error_message = error_msg
+
+                                if self.error_callback:
+                                    self.error_callback({
+                                        'type': 'execution_error',
+                                        'message': error_msg,
+                                        'node_id': msg_data.get('node_id'),
+                                        'node_type': msg_data.get('node_type'),
+                                        'prompt_id': msg_data.get('prompt_id', prompt_id)
+                                    })
+
+                            elif msg_type == 'progress':
+                                # Step progress within a node
+                                value = msg_data.get('value', 0)
+                                max_value = msg_data.get('max', 100)
+                                self.current_execution.progress = (value / max_value) * 100 if max_value > 0 else 0
+                                self.current_execution.progress_max = max_value
+
+                                if self.progress_callback:
+                                    self.progress_callback({
+                                        'type': 'progress',
+                                        'value': value,
+                                        'max': max_value,
+                                        'node': msg_data.get('node'),
+                                        'prompt_id': msg_data.get('prompt_id', prompt_id)
+                                    })
+
                     except Exception as e:
-                        print(f"Error processing WebSocket message: {e}")
+                        print(f"[ComfyUI] Error processing WebSocket message: {e}")
 
                 def on_error(ws, error):
-                    print(f"WebSocket error: {error}")
+                    print(f"[ComfyUI] WebSocket error: {error}")
+                    with self._execution_lock:
+                        if self.current_execution:
+                            self.current_execution.state = ExecutionState.FAILED
+                            self.current_execution.error_message = str(error)
 
                 def on_close(ws, close_status_code, close_msg):
-                    print("WebSocket connection closed")
+                    pass  # Silent close - normal behavior
+
+                def on_open(ws):
+                    pass  # Connection established
 
                 self.ws = websocket.WebSocketApp(ws_url,
                                                on_message=on_message,
                                                on_error=on_error,
-                                               on_close=on_close)
+                                               on_close=on_close,
+                                               on_open=on_open)
                 self.ws.run_forever()
 
             except Exception as e:
-                print(f"Failed to start progress monitoring: {e}")
+                print(f"[ComfyUI] Failed to start progress monitoring: {e}")
 
         # Start monitoring in separate thread
         thread = threading.Thread(target=monitor_progress, daemon=True)
@@ -573,6 +704,68 @@ class ComfyUIConnector:
 
     def close(self):
         """Close connections and cleanup"""
+        self.stop_health_monitor()
         if self.ws:
             self.ws.close()
         self.session.close()
+
+    # Callback setters for WebSocket events
+    def set_progress_callback(self, callback: Callable):
+        """Set callback for progress updates."""
+        self.progress_callback = callback
+
+    def set_status_callback(self, callback: Callable):
+        """Set callback for queue status updates."""
+        self.status_callback = callback
+
+    def set_executing_callback(self, callback: Callable):
+        """Set callback for node execution start."""
+        self.executing_callback = callback
+
+    def set_executed_callback(self, callback: Callable):
+        """Set callback for node completion."""
+        self.executed_callback = callback
+
+    def set_error_callback(self, callback: Callable):
+        """Set callback for execution errors."""
+        self.error_callback = callback
+
+    def get_execution_status(self) -> Optional[ExecutionStatus]:
+        """Get current execution status."""
+        with self._execution_lock:
+            return self.current_execution
+
+    # Health monitoring
+    def start_health_monitor(self, interval: int = 30, on_connection_lost: Callable = None):
+        """
+        Start background thread to monitor connection health.
+
+        Args:
+            interval: How often to check connection (seconds)
+            on_connection_lost: Callback when connection is lost
+        """
+        if self._monitoring:
+            return
+
+        self._monitoring = True
+        self._connection_lost_callback = on_connection_lost
+
+        def monitor():
+            consecutive_failures = 0
+            while self._monitoring:
+                if self.test_connection():
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 2 and self._connection_lost_callback:
+                        self._connection_lost_callback()
+                time.sleep(interval)
+
+        self._health_monitor_thread = threading.Thread(target=monitor, daemon=True)
+        self._health_monitor_thread.start()
+
+    def stop_health_monitor(self):
+        """Stop the health monitor thread."""
+        self._monitoring = False
+        if self._health_monitor_thread:
+            self._health_monitor_thread = None
