@@ -110,6 +110,12 @@ class ComfyUIControllerNode(BaseComfyUINode):
         # Setup knob changed callback
         node.addKnob(nuke.PyScript_Knob('knobChanged', '', 
                      'ComfyUIControllerNode.knob_changed_callback(nuke.thisNode())'))
+
+        # Append ComfyUI tab LAST (includes Debug Mode)
+        try:
+            self.add_comfyui_knobs_last(node)
+        except Exception:
+            pass
     
     def refresh_workflows(self, node: nuke.Node):
         """Refresh available workflows"""

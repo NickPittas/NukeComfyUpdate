@@ -153,7 +153,17 @@ class ImageConverter:
             else:
                 # Create new Read node
                 read_node = nuke.createNode('Read', inpanel=False)
-                read_node.setName('ComfyUI_Result')
+                # Name node from filename so versions don't collide in the nodegraph.
+                try:
+                    base = os.path.splitext(os.path.basename(image_path))[0]
+                    safe = ''.join(c if (c.isalnum() or c == '_') else '_' for c in base).strip('_')
+                    if not safe:
+                        safe = 'ComfyUI_Result'
+                    if len(safe) > 60:
+                        safe = safe[:60]
+                    read_node.setName(f"ComfyUI_{safe}")
+                except Exception:
+                    read_node.setName('ComfyUI_Result')
                 # Use forward slashes for Nuke compatibility
                 read_node['file'].setValue(image_path.replace('\\', '/'))
             

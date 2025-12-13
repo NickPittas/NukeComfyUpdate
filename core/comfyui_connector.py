@@ -333,11 +333,39 @@ class ComfyUIConnector:
             'subfolder': subfolder,
             'type': folder_type
         }
-        response = self._request_with_retry('get', f"{self.server_url}/view",
-                                           params=params, timeout=self.timeout)
-        if response and response.status_code == 200:
-            return response.content
+        # ComfyUI typically serves files at /view; some deployments/plugins expose /api/view.
+        for path in ("/view", "/api/view"):
+            response = self._request_with_retry('get', f"{self.server_url}{path}",
+                                               params=params, timeout=self.timeout)
+            if response and response.status_code == 200:
+                return response.content
         return None
+
+        def download_by_url(self, url_path_or_full: str) -> Optional[bytes]:
+            """Download bytes from a ComfyUI-provided URL (often from history output entries).
+
+            Supports absolute URLs or server-relative paths like '/view?...' or '/api/view?...'.
+            """
+            try:
+                if not url_path_or_full:
+                    return None
+
+                if url_path_or_full.startswith("http://") or url_path_or_full.startswith("https://"):
+                    url = url_path_or_full
+                else:
+                    if not url_path_or_full.startswith("/"):
+                        url_path_or_full = "/" + url_path_or_full
+                    url = f"{self.server_url}{url_path_or_full}"
+
+                response = self._request_with_retry('get', url, timeout=self.timeout)
+                if response and getattr(response, 'status_code', None) == 200:
+                    return response.content
+                status = getattr(response, 'status_code', None)
+                self.logger.error(f"Failed to download by url {url}: HTTP {status}")
+                return None
+            except Exception as e:
+                self.logger.error(f"Failed to download by url {url_path_or_full}: {e}")
+                return None
 
     def queue_prompt(self, workflow: Dict, progress_callback: Callable = None) -> Optional[str]:
         """
@@ -533,9 +561,37 @@ class ComfyUIConnector:
                 ws_url = self.server_url.replace('http://', 'ws://').replace('https://', 'wss://')
                 ws_url += f"/ws?clientId={self.client_id}"
 
+                # Throttle noisy decode/parse errors (some servers/plugins may send binary frames)
+                last_parse_error_ts = 0.0
+                parse_error_count = 0
+
                 def on_message(ws, message):
                     try:
-                        data = json_mod.loads(message)
+                        nonlocal last_parse_error_ts, parse_error_count
+
+                        # websocket-client can deliver either text (str) or binary (bytes).
+                        # ComfyUI progress messages are JSON; ignore binary frames.
+                        if isinstance(message, (bytes, bytearray)):
+                            # Fast path: ignore obvious binary frames
+                            if len(message) == 0:
+                                return
+                            try:
+                                msg_text = message.decode('utf-8')
+                            except Exception:
+                                # Not JSON/text; ignore
+                                return
+                        elif isinstance(message, str):
+                            msg_text = message
+                        else:
+                            # Unknown payload type
+                            return
+
+                        s = msg_text.lstrip()
+                        if not s or s[0] not in ('{', '['):
+                            # Not JSON
+                            return
+
+                        data = json_mod.loads(msg_text)
                         msg_type = data.get('type')
                         msg_data = data.get('data', {})
 
@@ -643,7 +699,12 @@ class ComfyUIConnector:
                                     })
 
                     except Exception as e:
-                        print(f"[ComfyUI] Error processing WebSocket message: {e}")
+                        # Avoid spamming the Script Editor on repeated parse errors
+                        now = time.time()
+                        parse_error_count += 1
+                        if (now - last_parse_error_ts) > 5.0 or parse_error_count <= 3:
+                            last_parse_error_ts = now
+                            print(f"[ComfyUI] Error processing WebSocket message: {e}")
 
                 def on_error(ws, error):
                     print(f"[ComfyUI] WebSocket error: {error}")

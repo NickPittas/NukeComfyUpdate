@@ -297,6 +297,18 @@ class BaseComfyUINode:
         def _do():
             try:
                 node['status'].setValue(status)
+                # Optional mirror for nodes that want status shown on another tab (e.g. Process tab)
+                if node.knob('process_status'):
+                    try:
+                        node['process_status'].setValue(status)
+                    except Exception:
+                        pass
+                # When debug_mode is enabled, also echo status to Script Editor.
+                try:
+                    if node.knob('debug_mode') and bool(node['debug_mode'].value()):
+                        print(f"[ComfyUI] {status}")
+                except Exception:
+                    pass
                 if is_error:
                     self.log_error(node, status)
                     node['error_log'].setVisible(True)
@@ -328,6 +340,11 @@ class BaseComfyUINode:
                         pass
                 if message:
                     node['status'].setValue(f"Progress: {progress:.1f}% - {message}")
+                    if node.knob('process_status'):
+                        try:
+                            node['process_status'].setValue(f"Progress: {progress:.1f}% - {message}")
+                        except Exception:
+                            pass
             except Exception:
                 pass
         try:
@@ -580,7 +597,12 @@ class BaseComfyUINode:
         """
         param_type = param_info.get('type', 'string')
         display_name = param_info.get('display_name', param_key)
-        default_value = param_info.get('default', param_info.get('current_value', ''))
+        # Prefer the workflow's current value when available so knobs reflect what's in the JSON.
+        # Fall back to declared defaults only when no current value exists.
+        if 'current_value' in param_info:
+            default_value = param_info.get('current_value')
+        else:
+            default_value = param_info.get('default', '')
 
         if param_type == 'int':
             knob = nuke.Int_Knob(param_key, display_name)
@@ -606,11 +628,16 @@ class BaseComfyUINode:
                 pass
         elif param_type == 'enum':
             knob = nuke.Enumeration_Knob(param_key, display_name, param_info.get('options', []))
-            if default_value in param_info.get('options', []):
-                try:
+            try:
+                options = param_info.get('options', [])
+                if default_value in options:
                     knob.setValue(default_value)
-                except Exception:
-                    pass
+                else:
+                    dv = param_info.get('default')
+                    if dv in options:
+                        knob.setValue(dv)
+            except Exception:
+                pass
         elif param_type == 'string':
             if param_info.get('multiline', False):
                 knob = nuke.Multiline_Eval_String_Knob(param_key, display_name)
